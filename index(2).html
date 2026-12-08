@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>สแกนหาคน</title>
+<style>
+  *{box-sizing:border-box;margin:0}
+  html,body{height:100%}
+  body{background:#07141c;color:#e8f4f8;font-family:system-ui,sans-serif;display:flex;flex-direction:column}
+  header{position:fixed;top:0;left:0;right:0;z-index:2;padding:16px;text-align:center;background:#07141ccc}
+  #status{font-size:1.1rem;font-weight:700}
+  #status.found{color:#ff4d4d}
+  main{flex:1;position:relative;min-height:0}
+  video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  video.night{filter:brightness(2.5) contrast(1.2)}
+  .mirror video,.mirror canvas{transform:scaleX(-1)}
+  footer{position:fixed;bottom:24px;left:0;right:0;display:flex;justify-content:center;gap:12px}
+  button{width:72px;height:72px;border:0;border-radius:50%;background:#294957;color:#fff;font:inherit;font-size:.85rem}
+  #start{background:#16a34a;font-weight:700}
+  #start.live{background:#dc2626}
+</style>
+</head>
+<body>
+<header><div id="status" role="status">กดปุ่มสีเขียวเพื่อเริ่ม</div></header>
+<main>
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</main>
+<footer>
+  <button id="flip">สลับกล้อง</button>
+  <button id="start">เริ่ม</button>
+  <button id="night">โหมดกลางคืน</button>
+  <button id="torch">ไฟฉาย</button>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface@0.1.0/dist/blazeface.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), canvas = $('overlay'), ctx = canvas.getContext('2d');
+const status = $('status'), startBtn = $('start');
+const boost = document.createElement('canvas');
+let torchOn = false;
+let model, faceModel, facing = 'environment', live = false, session = 0;
+
+function say(text, found = false) {
+  status.textContent = text;
+  status.classList.toggle('found', found);
+}
+
+function stop() {
+  live = false;
+  torchOn = false;
+  session++;
+  video.srcObject?.getTracks().forEach(t => t.stop());
+  video.srcObject = null;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  startBtn.textContent = 'เริ่ม';
+  startBtn.classList.remove('live');
+  say('หยุดแล้ว');
+}
+
+async function start() {
+  stop();
+  const id = session;
+  live = true;
+  startBtn.textContent = 'วาง';
+  startBtn.classList.add('live');
+  try {
+    say('กำลังเปิดกล้อง…');
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+    });
+    if (id !== session) return stream.getTracks().forEach(t => t.stop());
+    video.srcObject = stream;
+    document.querySelector('main').classList.toggle('mirror', facing === 'user');
+    await video.play();
+    say('กำลังโหลดตัวตรวจจับ…');
+    model = model || await cocoSsd.load({ base: 'mobilenet_v2' });
+    faceModel = faceModel || await blazeface.load();
+    scan(id);
+  } catch (e) {
+    if (id !== session) return;
+    stop();
+    say('เริ่มไม่ได้: ตรวจสิทธิ์กล้อง อินเทอร์เน็ต และเปิดผ่านลิงก์ https');
+  }
+}
+
+async function scan(id) {
+  if (id !== session) return;
+  try {
+    if (video.readyState >= 2) {
+      let input = video;
+      if (video.classList.contains('night')) {
+        boost.width = video.videoWidth;
+        boost.height = video.videoHeight;
+        const b = boost.getContext('2d');
+        b.filter = 'brightness(2.5) contrast(1.2)';
+        b.drawImage(video, 0, 0);
+        input = boost;
+      }
+      const people = (await model.detect(input, 20, 0.4)).filter(p => p.class === 'person');
+      const faces = await faceModel.estimateFaces(input, false);
+      if (id !== session) return;
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.lineWidth = 3;
+      ctx.fillStyle = ctx.strokeStyle = '#ff2b2b';
+      for (const { bbox: [x, y, w, h] } of people) {
+        ctx.strokeRect(x, y, w, h);
+        ctx.beginPath();
+        ctx.arc(x + w / 2, y + h / 2, 10, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = '#3dff8b';
+      for (const { topLeft: [x1, y1], bottomRight: [x2, y2] } of faces) {
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      }
+      say(`คน ${people.length} · ใบหน้า ${faces.length}`, people.length + faces.length > 0);
+    }
+  } catch (e) {
+    say('ตรวจจับสะดุด กำลังลองใหม่…');
+  }
+  requestAnimationFrame(() => scan(id));
+}
+
+startBtn.onclick = () => live ? stop() : start();
+$('flip').onclick = () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  if (live) start();
+};
+$('night').onclick = () => {
+  const on = video.classList.toggle('night');
+  $('night').textContent = on ? 'ปิดโหมดคืน' : 'โหมดกลางคืน';
+};
+$('torch').onclick = async () => {
+  const track = video.srcObject?.getVideoTracks()[0];
+  if (!track) return say('กดปุ่มเริ่มก่อน');
+  if (!track.getCapabilities?.().torch) return say('เครื่องหรือกล้องนี้เปิดไฟฉายจากเว็บไม่ได้');
+  try {
+    await track.applyConstraints({ advanced: [{ torch: !torchOn }] });
+    torchOn = !torchOn;
+  } catch (e) {
+    say('เปิดไฟฉายไม่สำเร็จ');
+  }
+};
+</script>
+</body>
+</html>
